@@ -1,0 +1,420 @@
+---
+date: "2026-12-10T20:00:00+08:00"
+draft: false
+title: 从单跳到多跳：SSH ProxyJump 多层跳板机配置
+categories:
+  - Dev Tools
+tags:
+  - SSH
+  - 跳板机
+  - 运维
+  - Linux
+description: 从原理到实战梳理 ProxyJump 的两跳与三跳配置、scp 透传、ProxyCommand 兼容方案，以及密钥管理、权限加固和常见故障排查。
+---
+
+生产环境为了安全，经常把机器藏进多层内网：要访问一台内网数据库服务器，得先登公网跳板机，再登内网跳板机，最后才到目标机。每访问一次输入三次密码，用 `ssh -t` 一层层跳也没法直接用 `scp` 传文件，断开后还得重走一遍流程，新人更是容易把登录顺序搞混。
+
+传统多跳的核心问题是“手动逐层登录、没有统一配置、工具兼容性差”。SSH ProxyJump（OpenSSH 7.3+）解决的就是这个问题：参数或配置文件写一次，`ssh target` 一键穿透多层跳板，`scp`、`sftp` 同样可用。
+
+下面按原理、两跳实战、三跳实战、旧版本兼容、优化、排查、最佳实践的顺序整理。
+
+## 一、ProxyJump 的工作原理
+
+以两跳架构为例，链路是：
+
+```text
+本地设备 → ProxyJump 指令 → 建立到公网跳板机（jump1）的加密通道
+        → 复用该通道建立到内网跳板机（jump2）的通道 → 连接目标服务器（target）
+```
+
+ProxyJump 会自动创建链式加密通道：本地只与第一层跳板机建立直接连接，后续跳板机之间的连接由 SSH 通过已建立的通道转发，本地不需要和中间跳板机单独通信。
+
+与传统方式对比：传统方法要手动登录每一层（`ssh jump1` → `ssh jump2` → `ssh target`），ProxyJump 只需一条 `ssh target`，底层通道由 SSH 自动管理。
+
+配置前需要确认三个前提：
+
+- **SSH 版本**：本地客户端与所有跳板机需要 OpenSSH 7.3+。CentOS 7+、Ubuntu 16.04+、macOS 10.12+ 默认满足，可用 `ssh -V` 查看，例如 `OpenSSH_8.0p1`。
+- **网络连通性**：每层跳板机要能访问下一层，比如 jump1 能 ping 通 jump2，jump2 能 ping 通 target。
+- **认证凭证**：本地要有所有跳板机和目标机的登录权限。推荐密钥登录，避免多次输入密码。
+
+## 二、两跳配置：公网跳板 → 内网跳板 → 目标
+
+最典型的多层架构，本地需要经过公网跳板机和内网跳板机才能访问目标服务器。下面分临时命令和配置文件两种方式。
+
+场景架构：
+
+- 公网跳板机（jump1）：`jump1.example.com`（IP：47.100.xxx.xxx），用户 `ops`，端口 22，公网可达。
+- 内网跳板机（jump2）：`jump2`（IP：192.168.1.1），用户 `dev`，端口 2222，仅 jump1 可达。
+- 目标服务器（target）：`target`（IP：192.168.2.10），用户 `dbadmin`，端口 22，仅 jump2 可达。
+
+### 2.1 临时命令（快速测试）
+
+`-J` 是 ProxyJump 的简写，跳板机链用逗号分隔：
+
+```bash
+# 格式：ssh -J 跳板机1登录信息,跳板机2登录信息 目标服务器登录信息
+ssh -J ops@jump1.example.com:22,dev@jump2:2222 -p 22 dbadmin@target
+```
+
+参数含义：
+
+- `-J ops@jump1.example.com:22`：第一层跳板机，指定用户名、主机名和端口。
+- `dev@jump2:2222`：第二层跳板机，指定用户名、IP 和端口。jump2 是内网地址，只有 jump1 能解析，本地不需要知道它的 IP。
+- `-p 22 dbadmin@target`：目标服务器。`-J` 里的 `[user@]host:port` 支持冒号写端口，但**最终目标机的端口要用 `-p` 指定**，OpenSSH 不支持 `user@host:port` 作为 ssh 的目标。
+
+执行效果：
+
+- 首次执行会依次验证各跳板机的指纹，按 `yes` 确认。
+- 用密码登录时会依次提示输入 jump1、jump2、target 的密码，三次输入比较繁琐，后面改用密钥。
+- 验证通过后直接进入 target 的终端，无需手动登录中间跳板机。
+
+### 2.2 配置文件（推荐）
+
+临时命令每次都要写完整跳板链。改用 `~/.ssh/config` 给目标机起别名后，只需要 `ssh target`，还可以配合密钥自动登录。
+
+**步骤 1：编辑本地 SSH 配置**
+
+先把配置文件的权限设成 600，否则 SSH 会拒绝加载：
+
+```bash
+# 打开或创建配置文件（权限必须为600，否则SSH拒绝加载）
+vim ~/.ssh/config && chmod 600 ~/.ssh/config
+```
+
+配置按节点分层写，目标机依赖跳板机：
+
+```text
+# 1. 第一层：公网跳板机（jump1）
+Host jump1
+  HostName jump1.example.com  # 公网域名或IP
+  User ops                    # 登录用户名
+  Port 22                     # SSH端口
+  IdentityFile ~/.ssh/id_ed25519_jump1  # 登录jump1的私钥（可选，推荐配置）
+  ServerAliveInterval 30      # 每30秒发送心跳，避免弱网络断连
+
+# 2. 第二层：内网跳板机（jump2）—— 依赖jump1
+Host jump2
+  HostName 192.168.1.1        # 内网IP（仅jump1可达，本地无需解析）
+  User dev                    # 登录用户名
+  Port 2222                   # SSH端口
+  IdentityFile ~/.ssh/id_ed25519_jump2  # 登录jump2的私钥
+  ProxyJump jump1             # 关键：通过jump1访问jump2
+
+# 3. 目标服务器（target）—— 依赖jump2
+Host target
+  HostName 192.168.2.10       # 目标服务器内网IP
+  User dbadmin                # 登录用户名
+  Port 22                     # SSH端口
+  IdentityFile ~/.ssh/id_ed25519_target  # 登录target的私钥
+  ProxyJump jump2             # 关键：通过jump2访问target（间接依赖jump1）
+```
+
+**步骤 2：配置密钥登录**
+
+如果各节点的公钥已经上传，可以跳过这一步。没有配置的话，把本地公钥传到各节点：
+
+```bash
+# 1. 上传公钥到jump1（需输入jump1密码）
+ssh-copy-id -i ~/.ssh/id_ed25519_jump1.pub ops@jump1.example.com
+
+# 2. 上传公钥到jump2（通过jump1跳转）
+ssh-copy-id -i ~/.ssh/id_ed25519_jump2.pub -J jump1 -p 2222 dev@jump2
+
+# 3. 上传公钥到target（通过jump2跳转）
+ssh-copy-id -i ~/.ssh/id_ed25519_target.pub -J jump1,jump2 dbadmin@target
+```
+
+`ssh-copy-id` 的目标不支持 `user@host:port` 这种写法，端口要用 `-p` 指定，且 `-p` 放在目标前面；默认的 22 端口可以省略。
+
+**步骤 3：一键登录**
+
+```bash
+# 直接通过别名登录，无需手动跳转
+ssh target
+```
+
+效果：不需要输入密码，也不需要手动登录 jump1、jump2，直接进入 target 终端。登录后执行 `ip addr` 或 `hostname`，确认当前所在的是 target 而不是跳板机。
+
+### 2.3 用 ProxyJump 传输文件
+
+传统多跳没法直接 `scp`，ProxyJump 兼容文件传输工具，格式与登录一致：
+
+```bash
+# 本地文件 → 目标服务器（通过两层跳板）
+scp -J jump1,jump2 ~/local-file.sql dbadmin@target:/data/backup/
+
+# 目标服务器文件 → 本地（通过两层跳板）
+scp -J jump1,jump2 dbadmin@target:/data/backup/remote-file.sql ~/local-dir/
+
+# 若已配置config文件，可简化为（无需指定-J，自动读取ProxyJump配置）
+scp ~/local-file.sql target:/data/backup/
+```
+
+`scp` 的 `host:path` 语法没有端口位，目标机的非默认端口用 `-P`（大写）指定；`-J` 里的跳板机仍可用冒号写端口。
+
+## 三、三跳配置：再穿透一层
+
+架构更复杂时（公网跳板 → 部门跳板 → 机房跳板 → 目标），思路不变：在配置文件里逐层设置 `ProxyJump` 依赖。
+
+- 公网跳板（jump1）：`jump1.example.com`，用户 `ops`，端口 22，本地直接访问。
+- 部门跳板（jump2）：`192.168.1.1`，用户 `dev`，端口 2222，依赖 jump1。
+- 机房跳板（jump3）：`192.168.2.1`，用户 `admin`，端口 22，依赖 jump2。
+- 目标服务器（target）：`192.168.3.10`，用户 `app`，端口 22，依赖 jump3。
+
+```text
+# 1. 公网跳板（jump1）
+Host jump1
+  HostName jump1.example.com
+  User ops
+  Port 22
+  IdentityFile ~/.ssh/id_ed25519_jump1
+
+# 2. 部门跳板（jump2）—— 依赖jump1
+Host jump2
+  HostName 192.168.1.1
+  User dev
+  Port 2222
+  IdentityFile ~/.ssh/id_ed25519_jump2
+  ProxyJump jump1
+
+# 3. 机房跳板（jump3）—— 依赖jump2（间接依赖jump1）
+Host jump3
+  HostName 192.168.2.1
+  User admin
+  Port 22
+  IdentityFile ~/.ssh/id_ed25519_jump3
+  ProxyJump jump2
+
+# 4. 目标服务器（target）—— 依赖jump3（间接依赖jump1、jump2）
+Host target
+  HostName 192.168.3.10
+  User app
+  Port 22
+  IdentityFile ~/.ssh/id_ed25519_target
+  ProxyJump jump3
+```
+
+```bash
+# 一键登录目标服务器（自动穿透三层跳板）
+ssh target
+
+# 三跳文件传输
+scp ~/app.jar target:/opt/app/
+```
+
+每层只声明自己直接依赖的上一跳，链条由 SSH 自己串起来，不需要在 target 里重复写 jump1、jump2。
+
+## 四、旧版本 SSH：ProxyCommand 兼容
+
+本地或跳板机的 SSH 低于 7.3（如 CentOS 6、旧版 Ubuntu）时不支持 ProxyJump，可以用 `ProxyCommand` 配合 `ssh -W` 实现同样的转发。
+
+两跳场景的配置：
+
+```text
+# 1. 公网跳板（jump1）—— 与之前一致
+Host jump1
+  HostName jump1.example.com
+  User ops
+  Port 22
+  IdentityFile ~/.ssh/id_ed25519_jump1
+
+# 2. 目标服务器（target）—— 用ProxyCommand替代ProxyJump
+Host target
+  HostName 192.168.2.10  # 目标服务器IP（需jump2能解析）
+  User dbadmin
+  Port 22
+  IdentityFile ~/.ssh/id_ed25519_target
+  # ProxyCommand：通过jump1连接到jump2，再转发到target
+  # 格式：ProxyCommand ssh -W %h:%p [跳板机2的ssh参数] 跳板机2
+  ProxyCommand ssh -W %h:%p -J ops@jump1.example.com:22 -p 2222 dev@jump2
+```
+
+参数解析：
+
+- `ssh -W %h:%p`：`-W` 表示把标准输入输出转发到指定主机和端口，`%h` 是目标的 HostName，`%p` 是目标端口。
+- 如果 jump2 本身需要通过 jump1 访问，在 `ssh` 后面加 `-J jump1`（旧版还可以用 `ProxyCommand ssh jump1 -W %h:%p` 嵌套）。
+- 和前面一样，ssh 的目标端口要用 `-p`，不能写成 `dev@jump2:2222`。
+
+登录与传输方式不变：`ssh target`、`scp 本地文件 target:路径`。
+
+## 五、稳定性与安全优化
+
+### 5.1 统一密钥管理
+
+如果多台跳板机和目标机共用一套密钥，可以在配置文件顶部用 `Host *` 全局指定，节点需要时再覆盖：
+
+```text
+# 全局配置（放在所有Host之前，优先级最低，节点可单独覆盖）
+Host *
+  IdentityFile ~/.ssh/id_ed25519_team  # 团队统一私钥
+  ServerAliveInterval 30               # 全局心跳配置
+  StrictHostKeyChecking accept-new     # 首次连接自动接受指纹（避免手动输入yes）
+
+# 节点配置（无需重复指定IdentityFile，除非用不同密钥）
+Host jump1
+  HostName jump1.example.com
+  User ops
+
+Host jump2
+  HostName 192.168.1.1
+  User dev
+  Port 2222
+  ProxyJump jump1
+```
+
+`StrictHostKeyChecking accept-new` 需要 OpenSSH 7.6+，更低版本仍然要手工确认指纹。
+
+### 5.2 用 ssh-agent 缓存 Passphrase
+
+私钥如果设了 Passphrase，频繁登录时可以用 `ssh-agent` 缓存，只需输入一次：
+
+```bash
+# 1. 启动ssh-agent（临时生效，仅当前终端）
+eval $(ssh-agent -s)
+
+# 2. 将私钥添加到agent缓存（输入一次Passphrase，后续无需再输）
+ssh-add ~/.ssh/id_ed25519_jump1
+ssh-add ~/.ssh/id_ed25519_jump2
+ssh-add ~/.ssh/id_ed25519_target
+
+# 3. 后续登录target，无需输入Passphrase
+ssh target
+```
+
+### 5.3 限制跳板机的转发权限
+
+为避免跳板机被当成任意流量的中转，在 `sshd_config` 里限制可转发的目标：
+
+```bash
+# 登录jump1（公网跳板机），编辑sshd_config
+sudo vim /etc/ssh/sshd_config
+```
+
+```text
+# 添加限制：仅允许jump1转发到jump2（192.168.1.1:2222）
+Match User ops  # 针对ops用户（登录jump1的用户）
+  AllowTcpForwarding yes  # 允许转发
+  PermitOpen 192.168.1.1:2222  # 仅允许转发到jump2的2222端口
+  X11Forwarding no  # 禁用X11转发，减少风险
+```
+
+```bash
+# 重启SSH服务生效
+sudo systemctl restart sshd
+```
+
+`PermitOpen` 在 `AllowTcpForwarding yes` 的情况下才生效；改完先用另一条会话验证自己还能登录，再断开当前会话。
+
+## 六、常见问题排查
+
+**1. `ssh: Could not resolve hostname jump2: Name or service not known`**
+
+原因：本地无法解析内网跳板机的主机名或 IP，jump2 只能从 jump1 访问。
+
+解决：`~/.ssh/config` 里 jump2 的 `HostName` 写内网 IP，并确认 `ProxyJump jump1` 配置正确，让 SSH 通过 jump1 去解析 jump2。
+
+**2. `command-line option "-J" is unknown`**
+
+原因：本地 SSH 版本低于 7.3，不支持 `-J`。
+
+解决：升级本地客户端（CentOS 6 可以通过 EPEL 源安装较新的 openssh-clients），或改用第四节的 `ProxyCommand`。
+
+**3. `Permission denied (publickey)`**
+
+原因：
+
+- 本地私钥权限过宽（如 755），SSH 拒绝使用。
+- 目标机没有把本地公钥写进 `~/.ssh/authorized_keys`。
+
+解决：
+
+```bash
+# 重置私钥权限
+chmod 600 ~/.ssh/id_ed25519_*
+
+# 重新上传公钥到目标服务器
+ssh-copy-id -i 私钥.pub -J 跳板链 目标用户@目标服务器
+```
+
+**4. `scp: Connection closed`**
+
+原因：中间跳板机关闭了 TCP 转发（`AllowTcpForwarding no`）。
+
+解决：登录对应跳板机，在 `sshd_config` 中改回 `AllowTcpForwarding yes`，重启 SSH 服务。
+
+## 七、最佳实践
+
+一份兼顾效率和安全的配置模板：
+
+```text
+# ~/.ssh/config 多跳通用模板
+Host *
+  # 基础优化
+  User ops                    # 默认用户名（可被节点覆盖）
+  Port 22                     # 默认SSH端口（可被节点覆盖）
+  IdentityFile ~/.ssh/id_ed25519  # 默认私钥
+  ServerAliveInterval 30       # 心跳保活
+  StrictHostKeyChecking accept-new  # 自动接受新指纹
+  Compression yes              # 启用压缩，加快弱网络传输
+
+# 第一层：公网跳板（jump1）
+Host jump1
+  HostName 47.100.xxx.xxx
+  User ops
+  Port 2222  # 非默认端口，提升安全性
+
+# 第二层：内网跳板（jump2）
+Host jump2
+  HostName 192.168.1.1
+  User dev
+  Port 22
+  ProxyJump jump1
+  IdentityFile ~/.ssh/id_ed25519_jump2  # 单独密钥
+
+# 第三层：目标服务器（按业务分组）
+# 数据库服务器
+Host db-*
+  User dbadmin
+  Port 22
+  ProxyJump jump2
+  IdentityFile ~/.ssh/id_ed25519_db
+
+Host db-mysql
+  HostName 192.168.2.10
+
+# 应用服务器
+Host app-*
+  User app
+  Port 22
+  ProxyJump jump2
+
+Host app-web1
+  HostName 192.168.2.20
+```
+
+通配符 `db-*`、`app-*` 让同组机器共享连接参数，只需要给每台机器补 `HostName`。
+
+安全注意事项：
+
+- **跳板机最小权限**：公网跳板机只开放必要端口（比如 SSH 用 2222 而不是 22），禁止直接登录 root，用 iptables 限制只有公司公网 IP 能连。
+- **密钥安全**：私钥设置 Passphrase（`ssh-keygen -t ed25519 -a 200` 生成时设置），避免私钥文件泄露导致全链路被破解。
+- **禁止明文密码登录**：所有节点在 `sshd_config` 中设置 `PasswordAuthentication no`，强制密钥登录。
+- **定期轮换密钥**：每 3–6 个月更换一次所有节点的 SSH 密钥。
+
+## 八、效率对比与速查表
+
+- 登录目标服务器：传统要手动登录 3 次（jump1→jump2→target）、输入 3 次密码；ProxyJump 只需一条 `ssh target`，无密码输入，约 5–10 倍。
+- 传输文件（scp）：传统要先传到跳板机再二次转发；ProxyJump 一条 `scp` 指令直达目标，约 3–5 倍。
+- 多目标切换：传统每次切换都要重走登录流程；ProxyJump 直接 `ssh` 目标别名，操作大幅减少。
+- 新人上手成本：传统要记住跳板机层级、IP 和端口；ProxyJump 只需记住目标别名（如 `ssh db-mysql`），学习成本降低约 80%。
+
+常用命令速查：
+
+- 临时两跳登录：`ssh -J jump1,jump2 -p 22 dbadmin@target`，无需配置文件，快速测试。
+- 配置文件两跳登录：`ssh target`，需提前配置 `~/.ssh/config`，一键登录。
+- 两跳文件传输：`scp -J jump1,jump2 ~/file.sql target:/data/`，临时传输，无需配置文件。
+- 配置文件多跳传输：`scp ~/file.sql target:/data/`，自动读取 ProxyJump 配置，简化指令。
+- 旧版本 SSH 两跳：`ssh -o ProxyCommand="ssh jump1 -W %h:%p" jump2`，替代 ProxyJump，兼容 OpenSSH 7.3 以下版本。
+- 查看 SSH 版本：`ssh -V`，需显示 OpenSSH_7.3+，否则没有 ProxyJump。
+
+从两跳到三跳，配置的差别只是在 `~/.ssh/config` 里多加一层 `ProxyJump` 依赖。真正需要花时间的是密钥、权限和排错，把这三块做扎实，跳板机层级再深也只是多写几行配置。
