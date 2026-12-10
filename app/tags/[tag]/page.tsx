@@ -4,7 +4,7 @@ import { PostCard } from "@/components/post-card"
 
 export async function generateStaticParams() {
   const tags = getAllTags()
-  return tags.map((item) => ({ tag: encodeURIComponent(item.tag) }))
+  return tags.map((item) => ({ tag: item.tag }))
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ tag: string }> }) {

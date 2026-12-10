@@ -5,7 +5,7 @@ import { PostCard } from "@/components/post-card"
 export async function generateStaticParams() {
   const categories = getAllCategories()
   return categories.map((item) => ({
-    category: encodeURIComponent(item.category),
+    category: item.category,
   }))
 }
 
