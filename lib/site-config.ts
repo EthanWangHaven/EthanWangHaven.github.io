@@ -13,6 +13,7 @@ export const siteConfig = {
     { name: "Blog", href: "/blog", icon: "book" },
     { name: "Tags", href: "/tags", icon: "tag" },
     { name: "Categories", href: "/categories", icon: "folder" },
+    { name: "Apps", href: "/apps", icon: "app" },
     { name: "Languages", href: "/languages", icon: "language" },
     { name: "Moments", href: "/moments", icon: "image" },
   ],

@@ -8,6 +8,7 @@ import {
   Book,
   Tag,
   Folder,
+  AppWindow,
   Languages,
   Image as ImageIcon,
   Search,
@@ -22,6 +23,7 @@ const iconMap: Record<string, LucideIcon> = {
   book: Book,
   tag: Tag,
   folder: Folder,
+  app: AppWindow,
   language: Languages,
   image: ImageIcon,
 }
@@ -107,7 +109,7 @@ export function Sidebar({ onSearchOpen }: SidebarProps) {
 
       {/* 移动端：胶囊式悬浮毛玻璃底部导航 */}
       <nav
-        className="fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-full px-2 py-2 md:hidden"
+        className="fixed bottom-4 left-1/2 z-40 flex max-w-[calc(100vw-1rem)] -translate-x-1/2 items-center gap-0 overflow-x-auto rounded-full px-1.5 py-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:hidden"
         style={{
           background: "var(--glass-bg)",
           backdropFilter: "blur(16px)",
@@ -123,7 +125,7 @@ export function Sidebar({ onSearchOpen }: SidebarProps) {
             <Link
               key={item.href}
               href={item.href}
-              className="group relative flex h-10 w-10 items-center justify-center rounded-full transition-all duration-300"
+              className="group relative flex h-9 w-9 items-center justify-center rounded-full transition-all duration-300"
               title={item.name}
             >
               {active && (
@@ -143,10 +145,10 @@ export function Sidebar({ onSearchOpen }: SidebarProps) {
           )
         })}
         {/* 搜索按钮 */}
-        <div className="mx-0.5 h-5 w-px bg-black/[0.06] dark:bg-white/[0.08]" />
+        <div className="mx-0 h-5 w-px bg-black/[0.06] dark:bg-white/[0.08]" />
         <button
           onClick={onSearchOpen}
-          className="flex h-10 w-10 items-center justify-center rounded-full transition-all duration-300 hover:bg-white/[0.15] dark:hover:bg-white/[0.08]"
+          className="flex h-9 w-9 items-center justify-center rounded-full transition-all duration-300 hover:bg-white/[0.15] dark:hover:bg-white/[0.08]"
           title="搜索"
         >
           <Search size={20} className="text-[var(--text-light)]" />
